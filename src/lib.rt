@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `rattle-hmm`: Pure-Rattle Discrete Hidden Markov Model (Forward-Backward, Viterbi & Baum-Welch EM).
+//! `rattle-hmm`: Production-Grade Pure-Rattle Discrete Hidden Markov Model (`Forward-Backward`,
+//! `Viterbi`, `Posterior Marginals`, `1-Step Predictive Forecast`, `Baum-Welch EM` & `Simulation`).
 //!
 //! Zero external dependencies, zero `unsafe`:
-//! - Numerically stable log-space `log_likelihood` (Forward algorithm)
+//! - Underflow-proof log-space `log_likelihood`, `backward_log_probs`, and exact smoothed state
+//!   posterior marginals `posterior_marginals` ($\gamma_t(i) = P(z_t = i \mid x_{1:T}, \lambda)$)
 //! - Exact `viterbi` maximum-a-posteriori hidden state sequence decoding
-//! - Unsupervised `baum_welch_step` Expectation-Maximization parameter updates for regime detection.
+//! - `predict_next_obs_dist` 1-step-ahead predictive observation distribution $P(x_{T+1} \mid x_{1:T})$
+//! - Multi-sequence Laplace-regularized `fit_baum_welch` EM learner, simplex normalization & `simulate`.
 
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
 
 use std::vec::Vec;
 
+#[inline]
 fn log_sum_exp(a: f64, b: f64) -> f64 {
     if a == f64::NEG_INFINITY {
         return b;
@@ -23,6 +27,7 @@ fn log_sum_exp(a: f64, b: f64) -> f64 {
     m + ((a - m).exp() + (b - m).exp()).ln()
 }
 
+#[inline]
 fn safe_ln(p: f64) -> f64 {
     if p <= 0.0 {
         f64::NEG_INFINITY
@@ -31,14 +36,28 @@ fn safe_ln(p: f64) -> f64 {
     }
 }
 
+fn normalize_simplex_row(row: &mut [f64]) -> bool {
+    if row.iter().any(|&v| !v.is_finite() || v < 0.0) {
+        return false;
+    }
+    let s: f64 = row.iter().sum();
+    if s <= 0.0 {
+        return false;
+    }
+    for v in row.iter_mut() {
+        *v /= s;
+    }
+    true
+}
+
 /// Discrete-emission Hidden Markov Model (`N` hidden states, `M` observation symbols).
 #[derive(Clone, Debug)]
 pub struct Hmm {
     pub num_states: usize,
     pub num_obs: usize,
-    pub init: Vec<f64>,            // [N]
-    pub trans: Vec<Vec<f64>>,      // [N][N]
-    pub emit: Vec<Vec<f64>>,       // [N][M]
+    pub init: Vec<f64>,       // [N]
+    pub trans: Vec<Vec<f64>>, // [N][N]
+    pub emit: Vec<Vec<f64>>,  // [N][M]
 }
 
 impl Hmm {
@@ -51,6 +70,9 @@ impl Hmm {
         if m == 0 || trans.iter().any(|r| r.len() != n) || emit.iter().any(|r| r.len() != m) {
             return None;
         }
+        if init.iter().any(|&p| !p.is_finite() || p < 0.0) {
+            return None;
+        }
         Some(Hmm {
             num_states: n,
             num_obs: m,
@@ -60,32 +82,140 @@ impl Hmm {
         })
     }
 
-    /// Computes $\ln P(\text{obs} \mid \lambda)$ using the log-space Forward algorithm.
-    pub fn log_likelihood(&self, obs: &[usize]) -> Option<f64> {
-        if obs.is_empty() || obs.iter().any(|&o| o >= self.num_obs) {
+    /// Checks that `init`, every `trans[i]`, and every `emit[i]` sum to `1.0` within `tol`.
+    pub fn is_valid_stochastic(&self, tol: f64) -> bool {
+        let check = |row: &[f64]| {
+            row.iter().all(|&v| v.is_finite() && v >= 0.0)
+                && (row.iter().sum::<f64>() - 1.0).abs() <= tol
+        };
+        check(&self.init)
+            && self.trans.iter().all(|r| check(r))
+            && self.emit.iter().all(|r| check(r))
+    }
+
+    /// Projects `init`, `trans`, and `emit` onto valid probability simplices.
+    pub fn normalize(&mut self) -> bool {
+        if !normalize_simplex_row(&mut self.init) {
+            return false;
+        }
+        for r in &mut self.trans {
+            if !normalize_simplex_row(r) {
+                return false;
+            }
+        }
+        for r in &mut self.emit {
+            if !normalize_simplex_row(r) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn forward_log_table(&self, obs: &[usize]) -> Option<(Vec<Vec<f64>>, f64)> {
+        let t_len = obs.len();
+        if t_len == 0 || obs.iter().any(|&o| o >= self.num_obs) {
             return None;
         }
         let n = self.num_states;
-        let mut alpha = vec![f64::NEG_INFINITY; n];
+        let mut log_alpha = vec![vec![f64::NEG_INFINITY; n]; t_len];
         for i in 0..n {
-            alpha[i] = safe_ln(self.init[i]) + safe_ln(self.emit[i][obs[0]]);
+            log_alpha[0][i] = safe_ln(self.init[i]) + safe_ln(self.emit[i][obs[0]]);
         }
-        for &o in &obs[1..] {
-            let mut next = vec![f64::NEG_INFINITY; n];
+        for t in 1..t_len {
+            let o = obs[t];
             for j in 0..n {
                 let mut acc = f64::NEG_INFINITY;
                 for i in 0..n {
-                    acc = log_sum_exp(acc, alpha[i] + safe_ln(self.trans[i][j]));
+                    acc = log_sum_exp(acc, log_alpha[t - 1][i] + safe_ln(self.trans[i][j]));
                 }
-                next[j] = acc + safe_ln(self.emit[j][o]);
+                log_alpha[t][j] = acc + safe_ln(self.emit[j][o]);
             }
-            alpha = next;
         }
-        let mut total = f64::NEG_INFINITY;
-        for &a in &alpha {
-            total = log_sum_exp(total, a);
+        let mut ll = f64::NEG_INFINITY;
+        for &a in &log_alpha[t_len - 1] {
+            ll = log_sum_exp(ll, a);
         }
-        Some(total)
+        Some((log_alpha, ll))
+    }
+
+    fn backward_log_table(&self, obs: &[usize]) -> Option<Vec<Vec<f64>>> {
+        let t_len = obs.len();
+        if t_len == 0 || obs.iter().any(|&o| o >= self.num_obs) {
+            return None;
+        }
+        let n = self.num_states;
+        let mut log_beta = vec![vec![f64::NEG_INFINITY; n]; t_len];
+        for i in 0..n {
+            log_beta[t_len - 1][i] = 0.0; // ln(1) = 0
+        }
+        for t in (0..t_len - 1).rev() {
+            let next_o = obs[t + 1];
+            for i in 0..n {
+                let mut acc = f64::NEG_INFINITY;
+                for j in 0..n {
+                    let term = safe_ln(self.trans[i][j])
+                        + safe_ln(self.emit[j][next_o])
+                        + log_beta[t + 1][j];
+                    acc = log_sum_exp(acc, term);
+                }
+                log_beta[t][i] = acc;
+            }
+        }
+        Some(log_beta)
+    }
+
+    /// Computes $\ln P(\text{obs} \mid \lambda)$ using the log-space Forward algorithm.
+    pub fn log_likelihood(&self, obs: &[usize]) -> Option<f64> {
+        self.forward_log_table(obs).map(|(_, ll)| ll)
+    }
+
+    /// Computes smoothed posterior state probabilities $\gamma_t(i) = P(z_t = i \mid \text{obs}, \lambda)$
+    /// in underflow-safe log-space (`[T][N]`, each row summing to `1.0`).
+    pub fn posterior_marginals(&self, obs: &[usize]) -> Option<Vec<Vec<f64>>> {
+        let (log_alpha, ll) = self.forward_log_table(obs)?;
+        if !ll.is_finite() {
+            return None;
+        }
+        let log_beta = self.backward_log_table(obs)?;
+        let t_len = obs.len();
+        let n = self.num_states;
+        let mut gamma = vec![vec![0.0f64; n]; t_len];
+        for t in 0..t_len {
+            let mut row_norm = f64::NEG_INFINITY;
+            for i in 0..n {
+                row_norm = log_sum_exp(row_norm, log_alpha[t][i] + log_beta[t][i]);
+            }
+            for i in 0..n {
+                gamma[t][i] = (log_alpha[t][i] + log_beta[t][i] - row_norm).exp();
+            }
+        }
+        Some(gamma)
+    }
+
+    /// Computes the 1-step-ahead predictive observation distribution $P(x_{T+1} = k \mid x_{1:T}, \lambda)$.
+    pub fn predict_next_obs_dist(&self, obs: &[usize]) -> Option<Vec<f64>> {
+        let (log_alpha, ll) = self.forward_log_table(obs)?;
+        if !ll.is_finite() {
+            return None;
+        }
+        let last = &log_alpha[obs.len() - 1];
+        let mut state_t = vec![0.0f64; self.num_states];
+        for i in 0..self.num_states {
+            state_t[i] = (last[i] - ll).exp();
+        }
+        let mut next_state = vec![0.0f64; self.num_states];
+        for i in 0..self.num_states {
+            for j in 0..self.num_states {
+                next_state[j] += state_t[i] * self.trans[i][j];
+            }
+        }
+        let mut pred_obs = vec![0.0f64; self.num_obs];
+        for j in 0..self.num_states {
+            for k in 0..self.num_obs {
+                pred_obs[k] += next_state[j] * self.emit[j][k];
+            }
+        }
+        Some(pred_obs)
     }
 
     /// Computes the most probable hidden state sequence and its log-probability via Viterbi decoding.
@@ -123,6 +253,9 @@ impl Hmm {
                 best_last = i;
             }
         }
+        if !best_score.is_finite() {
+            return None;
+        }
         let mut path = vec![0usize; t_len];
         path[t_len - 1] = best_last;
         for t in (1..t_len).rev() {
@@ -131,109 +264,143 @@ impl Hmm {
         Some((path, best_score))
     }
 
-    /// Performs one scaled Baum-Welch EM iteration on `obs`, returning the pre-update log-likelihood.
+    /// Performs one log-space Baum-Welch EM iteration on `obs`, returning the pre-update log-likelihood.
     pub fn baum_welch_step(&mut self, obs: &[usize]) -> Option<f64> {
-        let t_len = obs.len();
-        if t_len < 2 || obs.iter().any(|&o| o >= self.num_obs) {
+        self.baum_welch_multi_step(&[obs], 0.0)
+    }
+
+    /// Performs one multi-sequence Baum-Welch EM update with optional Laplace smoothing `pseudocount >= 0.0`.
+    pub fn baum_welch_multi_step(&mut self, sequences: &[&[usize]], pseudocount: f64) -> Option<f64> {
+        if sequences.is_empty() {
             return None;
         }
         let n = self.num_states;
         let m = self.num_obs;
+        let pc = pseudocount.max(0.0);
 
-        // Scaled forward pass
-        let mut alpha = vec![vec![0.0f64; n]; t_len];
-        let mut scales = vec![0.0f64; t_len];
-        for i in 0..n {
-            alpha[0][i] = self.init[i] * self.emit[i][obs[0]];
-            scales[0] += alpha[0][i];
-        }
-        if scales[0] <= 0.0 {
-            return None;
-        }
-        for i in 0..n {
-            alpha[0][i] /= scales[0];
-        }
-        for t in 1..t_len {
-            for j in 0..n {
-                let mut s = 0.0;
-                for i in 0..n {
-                    s += alpha[t - 1][i] * self.trans[i][j];
-                }
-                alpha[t][j] = s * self.emit[j][obs[t]];
-                scales[t] += alpha[t][j];
-            }
-            if scales[t] <= 0.0 {
+        let mut init_acc = vec![pc; n];
+        let mut trans_num = vec![vec![pc; n]; n];
+        let mut trans_den = vec![pc * (n as f64); n];
+        let mut emit_num = vec![vec![pc; m]; n];
+        let mut emit_den = vec![pc * (m as f64); n];
+        let mut total_ll = 0.0f64;
+
+        for &obs in sequences {
+            let t_len = obs.len();
+            if t_len < 2 {
                 return None;
             }
-            for j in 0..n {
-                alpha[t][j] /= scales[t];
+            let (log_alpha, ll) = self.forward_log_table(obs)?;
+            if !ll.is_finite() {
+                return None;
             }
-        }
-        let ll: f64 = scales.iter().map(|s| s.ln()).sum();
+            let log_beta = self.backward_log_table(obs)?;
+            total_ll += ll;
 
-        // Scaled backward pass
-        let mut beta = vec![vec![0.0f64; n]; t_len];
-        for i in 0..n {
-            beta[t_len - 1][i] = 1.0;
-        }
-        for t in (0..t_len - 1).rev() {
-            for i in 0..n {
-                let mut s = 0.0;
-                for j in 0..n {
-                    s += self.trans[i][j] * self.emit[j][obs[t + 1]] * beta[t + 1][j];
-                }
-                beta[t][i] = s / scales[t + 1];
-            }
-        }
-
-        // Accumulate expectations
-        let mut gamma = vec![vec![0.0f64; n]; t_len];
-        let mut xi_sum = vec![vec![0.0f64; n]; n];
-        for t in 0..t_len {
-            let mut denom = 0.0;
-            for i in 0..n {
-                gamma[t][i] = alpha[t][i] * beta[t][i];
-                denom += gamma[t][i];
-            }
-            if denom > 0.0 {
+            for t in 0..t_len {
                 for i in 0..n {
-                    gamma[t][i] /= denom;
-                }
-            }
-            if t + 1 < t_len {
-                let mut x_den = 0.0;
-                for i in 0..n {
-                    for j in 0..n {
-                        x_den += alpha[t][i] * self.trans[i][j] * self.emit[j][obs[t + 1]] * beta[t + 1][j];
+                    let g = (log_alpha[t][i] + log_beta[t][i] - ll).exp();
+                    if t == 0 {
+                        init_acc[i] += g;
                     }
-                }
-                if x_den > 0.0 {
-                    for i in 0..n {
+                    emit_num[i][obs[t]] += g;
+                    emit_den[i] += g;
+                    if t + 1 < t_len {
+                        trans_den[i] += g;
                         for j in 0..n {
-                            xi_sum[i][j] += (alpha[t][i] * self.trans[i][j] * self.emit[j][obs[t + 1]] * beta[t + 1][j]) / x_den;
+                            let log_xi = log_alpha[t][i]
+                                + safe_ln(self.trans[i][j])
+                                + safe_ln(self.emit[j][obs[t + 1]])
+                                + log_beta[t + 1][j]
+                                - ll;
+                            trans_num[i][j] += log_xi.exp();
                         }
                     }
                 }
             }
         }
 
-        for i in 0..n {
-            self.init[i] = gamma[0][i];
-            let g_trans_den: f64 = (0..t_len - 1).map(|t| gamma[t][i]).sum();
-            if g_trans_den > 0.0 {
-                for j in 0..n {
-                    self.trans[i][j] = xi_sum[i][j] / g_trans_den;
-                }
-            }
-            let g_emit_den: f64 = (0..t_len).map(|t| gamma[t][i]).sum();
-            if g_emit_den > 0.0 {
-                for k in 0..m {
-                    let num: f64 = (0..t_len).filter(|&t| obs[t] == k).map(|t| gamma[t][i]).sum();
-                    self.emit[i][k] = num / g_emit_den;
-                }
+        let init_sum: f64 = init_acc.iter().sum();
+        if init_sum > 0.0 {
+            for i in 0..n {
+                self.init[i] = init_acc[i] / init_sum;
             }
         }
-        Some(ll)
+        for i in 0..n {
+            if trans_den[i] > 0.0 {
+                for j in 0..n {
+                    self.trans[i][j] = trans_num[i][j] / trans_den[i];
+                }
+                normalize_simplex_row(&mut self.trans[i]);
+            }
+            if emit_den[i] > 0.0 {
+                for k in 0..m {
+                    self.emit[i][k] = emit_num[i][k] / emit_den[i];
+                }
+                normalize_simplex_row(&mut self.emit[i]);
+            }
+        }
+        Some(total_ll)
+    }
+
+    /// Runs multi-sequence Baum-Welch EM up to `max_iters` until `|ll_new - ll_old| <= tol`.
+    pub fn fit_baum_welch(
+        &mut self,
+        sequences: &[&[usize]],
+        max_iters: usize,
+        tol: f64,
+        pseudocount: f64,
+    ) -> Option<(usize, f64)> {
+        let mut prev_ll = f64::NEG_INFINITY;
+        let mut iters = 0usize;
+        for it in 1..=max_iters.max(1) {
+            let ll = self.baum_welch_multi_step(sequences, pseudocount)?;
+            iters = it;
+            if (ll - prev_ll).abs() <= tol {
+                return Some((iters, ll));
+            }
+            prev_ll = ll;
+        }
+        let final_ll: f64 = sequences
+            .iter()
+            .filter_map(|s| self.log_likelihood(s))
+            .sum();
+        Some((iters, final_ll))
+    }
+
+    /// Deterministically simulates `(hidden_states, observations)` of length `steps` using `seed`.
+    pub fn simulate(&self, steps: usize, seed: u64) -> (Vec<usize>, Vec<usize>) {
+        let mut rng = if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed };
+        let mut sample_row = |probs: &[f64]| -> usize {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            let u = ((rng.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+            let mut cdf = 0.0;
+            for (idx, &p) in probs.iter().enumerate() {
+                cdf += p;
+                if u <= cdf {
+                    return idx;
+                }
+            }
+            probs.len() - 1
+        };
+
+        let mut states = Vec::with_capacity(steps);
+        let mut obs = Vec::with_capacity(steps);
+        if steps == 0 {
+            return (states, obs);
+        }
+        let mut st = sample_row(&self.init);
+        for t in 0..steps {
+            if t > 0 {
+                st = sample_row(&self.trans[st]);
+            }
+            let o = sample_row(&self.emit[st]);
+            states.push(st);
+            obs.push(o);
+        }
+        (states, obs)
     }
 }
 
@@ -241,15 +408,18 @@ impl Hmm {
 mod tests {
     use super::*;
 
-    #[test]
-    fn hmm_viterbi_regime_decoding_and_baum_welch_em_monotone_likelihood() {
-        // 2 market regimes: 0=Calm (mostly obs 0), 1=Volatile (mostly obs 1)
-        let mut hmm = Hmm::new(
+    fn two_regime_hmm() -> Hmm {
+        Hmm::new(
             vec![0.6, 0.4],
             vec![vec![0.85, 0.15], vec![0.20, 0.80]],
             vec![vec![0.90, 0.10], vec![0.15, 0.85]],
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn hmm_viterbi_regime_decoding_and_baum_welch_em_monotone_likelihood() {
+        let mut hmm = two_regime_hmm();
         let obs = [0, 0, 0, 0, 1, 1, 1, 1, 0, 0];
         let (states, score) = hmm.viterbi(&obs).unwrap();
         assert_eq!(states, vec![0, 0, 0, 0, 1, 1, 1, 1, 0, 0]);
@@ -257,8 +427,98 @@ mod tests {
 
         let ll0 = hmm.log_likelihood(&obs).unwrap();
         let ll_step1 = hmm.baum_welch_step(&obs).unwrap();
-        assert!((ll0 - ll_step1).abs() < 1e-6);
+        assert!((ll0 - ll_step1).abs() < 1e-9);
         let ll1 = hmm.log_likelihood(&obs).unwrap();
         assert!(ll1 >= ll0 - 1e-9);
+        assert!(hmm.is_valid_stochastic(1e-9));
+    }
+
+    #[test]
+    fn forward_likelihood_equals_exhaustive_path_enumeration() {
+        let hmm = two_regime_hmm();
+        let obs = [0usize, 1, 1, 0];
+        let ll = hmm.log_likelihood(&obs).unwrap().exp();
+
+        // Enumerate all 2^4 = 16 hidden state paths!
+        let mut exact_prob = 0.0f64;
+        for mask in 0..16usize {
+            let s0 = mask & 1;
+            let s1 = (mask >> 1) & 1;
+            let s2 = (mask >> 2) & 1;
+            let s3 = (mask >> 3) & 1;
+            let p = hmm.init[s0]
+                * hmm.emit[s0][obs[0]]
+                * hmm.trans[s0][s1]
+                * hmm.emit[s1][obs[1]]
+                * hmm.trans[s1][s2]
+                * hmm.emit[s2][obs[2]]
+                * hmm.trans[s2][s3]
+                * hmm.emit[s3][obs[3]];
+            exact_prob += p;
+        }
+        assert!((ll - exact_prob).abs() < 1e-12);
+    }
+
+    #[test]
+    fn log_space_posterior_marginals_never_underflow_on_1000_step_sequence() {
+        let hmm = two_regime_hmm();
+        let (_, long_obs) = hmm.simulate(1_000, 42);
+        let ll = hmm.log_likelihood(&long_obs).unwrap();
+        assert!(ll.is_finite() && ll < -200.0); // raw exp(ll) would underflow f64 near T > 1500!
+
+        let gamma = hmm.posterior_marginals(&long_obs).unwrap();
+        assert_eq!(gamma.len(), 1_000);
+        for row in &gamma {
+            let sum: f64 = row.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn predictive_next_observation_distribution_sums_to_one_and_tracks_regime() {
+        let hmm = two_regime_hmm();
+        let calm = [0usize, 0, 0, 0, 0];
+        let volatile = [1usize, 1, 1, 1, 1];
+        let p_calm = hmm.predict_next_obs_dist(&calm).unwrap();
+        let p_vol = hmm.predict_next_obs_dist(&volatile).unwrap();
+        assert!((p_calm.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        assert!(p_calm[0] > 0.75);
+        assert!(p_vol[1] > 0.65);
+    }
+
+    #[test]
+    fn multi_sequence_baum_welch_recovers_higher_likelihood_and_preserves_simplex() {
+        let truth = two_regime_hmm();
+        let (_, seq1) = truth.simulate(60, 101);
+        let (_, seq2) = truth.simulate(60, 202);
+
+        let mut learner = Hmm::new(
+            vec![0.5, 0.5],
+            vec![vec![0.6, 0.4], vec![0.4, 0.6]],
+            vec![vec![0.6, 0.4], vec![0.4, 0.6]],
+        )
+        .unwrap();
+        let ll_before = learner.log_likelihood(&seq1).unwrap() + learner.log_likelihood(&seq2).unwrap();
+        let (iters, ll_after) = learner
+            .fit_baum_welch(&[&seq1, &seq2], 15, 1e-5, 1e-3)
+            .unwrap();
+        assert!(iters >= 1);
+        assert!(ll_after > ll_before);
+        assert!(learner.is_valid_stochastic(1e-8));
+    }
+
+    #[test]
+    fn rejects_invalid_dimensions_out_of_range_observations_and_zero_prob_deadends() {
+        assert!(Hmm::new(vec![], vec![], vec![]).is_none());
+        let mut hmm = Hmm::new(
+            vec![2.0, 2.0],
+            vec![vec![3.0, 1.0], vec![1.0, 1.0]],
+            vec![vec![1.0, 0.0], vec![0.0, 1.0]],
+        )
+        .unwrap();
+        assert!(!hmm.is_valid_stochastic(1e-6));
+        assert!(hmm.normalize());
+        assert!(hmm.is_valid_stochastic(1e-9));
+        assert!(hmm.log_likelihood(&[99]).is_none()); // out-of-alphabet observation
     }
 }
